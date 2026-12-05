@@ -616,6 +616,17 @@ assert_contains "$(run search 'legacy deployment notes' --json)" "$OLD_SESSION_I
 assert_contains "$(run search edited-visible --json)" "$SESSION_ID"
 assert_not_contains "$(run search marker-final --json)" "$SESSION_ID"
 assert_not_contains "$(run search hidden-reasoning --json)" "$SESSION_ID"
+
+# Sort eligible sessions before scanning content. The limit counts matches,
+# not candidates, across both stores and with tied creation times.
+sqlite3 "$DB" <<SQL
+UPDATE session SET time_created=$OLDER_MS WHERE id='$OLD_SESSION_ID';
+UPDATE session_v2 SET time_created=$OLDER_MS WHERE id='$SESSION_ID';
+SQL
+mixed_matches="$(run search 'edited-visible deployment' --fuzzy --no-index --json)"
+json_assert "$mixed_matches" "assert(data.map(row => row.id).join() === ['$SESSION_ID', '$OLD_SESSION_ID'].sort().join(), 'mixed search should order tied matches by ID')"
+mixed_limited="$(run search 'edited-visible deployment' --fuzzy --no-index --json --limit 1)"
+json_assert "$mixed_limited" "assert(data.length === 1 && data[0].id === ['$SESSION_ID', '$OLD_SESSION_ID'].sort()[0], 'mixed search should limit matches, not candidates')"
 assert_fails move "$OLD_SESSION_ID" /tmp/sesh-test-project --apply
 assert_fails index
 sqlite3 "$DB" "UPDATE session SET time_created=9999999999999 WHERE id='$OLD_SESSION_ID';"

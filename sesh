@@ -587,14 +587,15 @@ cmd_search() {
     fi
   fi
 
-  local session_filter select_sql filter_sql result
+  local session_filter fields order filter_sql result
   local output_opts=(-header -column)
   if (( json_output )); then
     output_opts=(-json)
   fi
   session_filter="$(session_filter_clause s "$verbose")"
-  select_sql="SELECT s.id, s.directory, s.title, datetime(s.time_created/1000,'unixepoch') as created, datetime(s.time_updated/1000,'unixepoch') as updated FROM session s"
-  filter_sql="AND ${session_filter}${date_condition} ORDER BY s.time_created DESC LIMIT $limit;"
+  fields="s.id, s.directory, s.title, datetime(s.time_created/1000,'unixepoch') as created, datetime(s.time_updated/1000,'unixepoch') as updated"
+  order="ORDER BY s.time_created DESC, s.id"
+  filter_sql="AND ${session_filter}${date_condition} $order LIMIT $limit;"
 
   # Keep FTS matches in SQLite. Do not send each candidate ID through Bash.
   # If the index cannot be used, fall through to the LIKE scan.
@@ -610,7 +611,7 @@ cmd_search() {
       match_sql="$(escape_sql "$match_expr")"
       if index_sync 1 && result="$(read_db -bail "${output_opts[@]}" "
         ATTACH DATABASE 'file:${index_uri}?mode=ro' AS idx;
-        $select_sql
+        SELECT $fields FROM session s
         WHERE s.id IN (SELECT DISTINCT session_id FROM idx.search_fts WHERE search_fts MATCH '${match_sql}')
         $filter_sql" 2>/dev/null)"; then
         if (( json_output )); then
@@ -637,7 +638,15 @@ cmd_search() {
     where_clause+="$(search_content_clause "${terms[@]}")"
   fi
 
-  local sql="$select_sql WHERE (${where_clause}) $filter_sql"
+  local sql="SELECT $fields FROM session s WHERE (${where_clause}) $filter_sql"
+  if (( search_content )); then
+    # LIMIT -1 keeps SQLite from flattening the ordered candidate query.
+    # Scan content in that order so the outer LIMIT can stop after enough matches.
+    sql="SELECT $fields FROM (
+      SELECT s.id, s.directory, s.title, s.time_created, s.time_updated
+      FROM session s WHERE ${session_filter}${date_condition} $order LIMIT -1
+    ) s WHERE (${where_clause}) $order LIMIT $limit;"
+  fi
   if (( json_output )); then
     result="$(read_db -json "$sql")"
     printf '%s\n' "${result:-[]}"
