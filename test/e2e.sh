@@ -586,6 +586,15 @@ broad_indexed="$(run search broad --limit 1000 --json)"
 broad_no_index="$(run search broad --limit 1000 --json --no-index)"
 [[ "$broad_indexed" == "$broad_no_index" ]] || { printf 'Broad index and --no-index search outputs differ; candidates may be capped\n' >&2; exit 1; }
 json_assert "$broad_indexed" 'assert(data.length === 501, "broad search should return every matching session")'
+filtered_indexed="$(run search broad --until 7d --limit 3 --json)"
+filtered_scan="$(run search broad --until 7d --limit 3 --json --no-index)"
+[[ "$filtered_indexed" == "$filtered_scan" ]] || { printf 'Indexed date and limit filters changed search output\n' >&2; exit 1; }
+json_assert "$filtered_indexed" 'assert(data.length === 3, "broad search should limit matching rows after date filters")'
+special_index="$TMPDIR/index with '%?#.db"
+special_result="$(OPENCODE_DB="$DB" SESH_INDEX_DB="$special_index" "$ROOT/sesh" search "it's valid" --json)"
+[[ -f "$special_index" && "$special_result" == "$indexed_result" ]] || { printf 'Search failed with a special-character index path\n' >&2; exit 1; }
+fallback_result="$(OPENCODE_DB="$DB" SESH_INDEX_DB="$DB/index.db" "$ROOT/sesh" search "it's valid" --json)"
+[[ "$fallback_result" == "$no_index_result" ]] || { printf 'Search did not fall back when the index was unavailable\n' >&2; exit 1; }
 
 # A partially migrated DB exposes legacy-only IDs, never stale duplicate content.
 sqlite3 "$DB" <<SQL
@@ -603,6 +612,10 @@ assert_contains "$(run list --verbose --json)" 'ses_v2_child'
 assert_contains "$(run show "$SESSION_ID")" 'tokens: 42'
 assert_not_contains "$(run log "$SESSION_ID")" "marker-final"
 assert_contains "$(run log "$OLD_SESSION_ID")" "legacy deployment notes"
+assert_contains "$(run search 'legacy deployment notes' --json)" "$OLD_SESSION_ID"
+assert_contains "$(run search edited-visible --json)" "$SESSION_ID"
+assert_not_contains "$(run search marker-final --json)" "$SESSION_ID"
+assert_not_contains "$(run search hidden-reasoning --json)" "$SESSION_ID"
 assert_fails move "$OLD_SESSION_ID" /tmp/sesh-test-project --apply
 assert_fails index
 sqlite3 "$DB" "UPDATE session SET time_created=9999999999999 WHERE id='$OLD_SESSION_ID';"

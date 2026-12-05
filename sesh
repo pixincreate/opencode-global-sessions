@@ -174,6 +174,13 @@ escape_sql() {
   printf '%s' "$1" | sed "s/'/''/g"
 }
 
+escape_db_uri_path() {
+  local path="${1//%/%25}"
+  path="${path//\?/%3F}"
+  path="${path//#/%23}"
+  escape_sql "$path"
+}
+
 resolve_path() {
   local input="$1"
   local resolved
@@ -295,10 +302,7 @@ index_sync() {
   stamp="2:trigram:${escaped_db}"
   # ATTACH the source database through a read-only URI. Percent-encode the
   # characters that would otherwise be parsed as URI delimiters.
-  uri_db="${DB//%/%25}"
-  uri_db="${uri_db//\?/%3F}"
-  uri_db="${uri_db//#/%23}"
-  uri_db="$(escape_sql "$uri_db")"
+  uri_db="$(escape_db_uri_path "$DB")"
 
   mkdir -p "$(dirname "$target")" 2>/dev/null || return 1
 
@@ -378,11 +382,36 @@ index_match_expr() {
   printf '%s' "$expr"
 }
 
-index_search_ids() {
-  local match_expr="$1"
-  local match_sql
-  match_sql="$(escape_sql "$match_expr")"
-  sqlite3 "$INDEX_DB" "SELECT DISTINCT session_id FROM search_fts WHERE search_fts MATCH '${match_sql}';" 2>/dev/null
+# Search each storage table by session ID. SQLite can otherwise scan the
+# combined part view before applying the session, date, and result limits.
+search_content_clause() {
+  local column conditions sep word
+  local sources=() matches=()
+  if [[ "$HAS_V2" == 2 ]]; then
+    sources+=("FROM main.session_message m WHERE m.session_id = s.id AND m.type = 'user'")
+    matches+=("json_extract(m.data, '$.text')")
+    sources+=("FROM main.session_message m, json_each(m.data, '$.content') c WHERE m.session_id = s.id AND m.type = 'assistant' AND json_extract(c.value, '$.type') = 'text'")
+    matches+=("json_extract(c.value, '$.text')")
+  fi
+  if [[ "$HAS_V1" == 3 ]]; then
+    local legacy="FROM main.part p WHERE p.session_id = s.id AND json_extract(p.data, '$.type') = 'text'"
+    if [[ "$HAS_V2" == 2 ]]; then
+      legacy+=" AND NOT EXISTS (SELECT 1 FROM main.session_v2 v WHERE v.id = s.id)"
+    fi
+    sources+=("$legacy")
+    matches+=("json_extract(p.data, '$.text')")
+  fi
+  local i
+  for ((i = 0; i < ${#sources[@]}; i++)); do
+    column="${matches[$i]}"
+    conditions=""
+    sep=""
+    for word in "$@"; do
+      conditions+="${sep}${column} LIKE '%${word}%'"
+      sep=" OR "
+    done
+    printf ' OR EXISTS (SELECT 1 %s AND (%s))' "${sources[$i]}" "$conditions"
+  done
 }
 
 format_session_row() {
@@ -542,74 +571,6 @@ cmd_search() {
     exit 1
   fi
 
-  local escaped
-  escaped="$(escape_sql "$query")"
-
-  local where_clause=""
-  local match_expr
-  match_expr="$(index_match_expr "$query" "$fuzzy")"
-
-  # Prefer the sidecar FTS5 index on v2-only databases. Any failure falls
-  # through to the LIKE scan below.
-  if (( use_index && search_content )) && [[ "$HAS_V2" == 2 && "$HAS_V1" == 0 && -n "$match_expr" ]]; then
-    if [[ ! -f "$INDEX_DB" ]]; then
-      echo "sesh: building search index (one-time)…" >&2
-    fi
-    local index_ids=""
-    if index_sync 1 && index_ids="$(index_search_ids "$match_expr")"; then
-      if [[ -z "$index_ids" ]]; then
-        where_clause="0"
-      else
-        local index_id_list="" index_id
-        while IFS= read -r index_id; do
-          [[ -z "$index_id" ]] && continue
-          index_id_list="${index_id_list}'$(escape_sql "$index_id")',"
-        done <<< "$index_ids"
-        where_clause="s.id IN (${index_id_list%,})"
-      fi
-    fi
-  fi
-
-  if [[ -z "$where_clause" ]]; then
-    local wildcard="%"
-    local query_pattern="${wildcard}${escaped}${wildcard}"
-
-    if (( fuzzy )); then
-      # Fuzzy: match each word independently
-      local words
-      IFS=' ' read -ra words <<< "$escaped"
-      local fuzzy_conditions=()
-      for word in "${words[@]}"; do
-        fuzzy_conditions+=("(s.title LIKE '%${word}%' OR s.directory LIKE '%${word}%')")
-      done
-      local title_dir_condition="${fuzzy_conditions[0]}"
-      local i
-      for ((i = 1; i < ${#fuzzy_conditions[@]}; i++)); do
-        title_dir_condition="${title_dir_condition} OR ${fuzzy_conditions[$i]}"
-      done
-
-      where_clause="$title_dir_condition"
-
-      if (( search_content )); then
-        local part_conditions=()
-        for word in "${words[@]}"; do
-          part_conditions+=("json_extract(p.data, '$.text') LIKE '%${word}%'")
-        done
-        local part_condition="${part_conditions[0]}"
-        for ((i = 1; i < ${#part_conditions[@]}; i++)); do
-          part_condition="${part_condition} OR ${part_conditions[$i]}"
-        done
-        where_clause="($where_clause OR EXISTS (SELECT 1 FROM part p WHERE p.session_id = s.id AND json_extract(p.data, '$.type') = 'text' AND ($part_condition)))"
-      fi
-    else
-      where_clause="(s.title LIKE '${query_pattern}' OR s.directory LIKE '${query_pattern}')"
-
-      if (( search_content )); then
-        where_clause="($where_clause OR EXISTS (SELECT 1 FROM part p WHERE p.session_id = s.id AND json_extract(p.data, '$.type') = 'text' AND json_extract(p.data, '$.text') LIKE '${query_pattern}'))"
-      fi
-    fi
-  fi
-
   local date_condition=""
   if [[ -n "$since" ]]; then
     local since_ts
@@ -626,23 +587,60 @@ cmd_search() {
     fi
   fi
 
-  local sql
-  local session_filter
-  session_filter="$(session_filter_clause s "$verbose")"
-  sql="SELECT s.id, s.directory, s.title, datetime(s.time_created/1000,'unixepoch') as created, datetime(s.time_updated/1000,'unixepoch') as updated
-FROM session s
-WHERE (${where_clause}) AND ${session_filter}${date_condition}
-ORDER BY s.time_created DESC
-LIMIT $limit;"
-
+  local session_filter select_sql filter_sql result
+  local output_opts=(-header -column)
   if (( json_output )); then
-    local json_result
-    json_result="$(read_db -json "$sql")"
-    if [[ -z "$json_result" ]]; then
-      printf '[]\n'
-    else
-      printf '%s\n' "$json_result"
+    output_opts=(-json)
+  fi
+  session_filter="$(session_filter_clause s "$verbose")"
+  select_sql="SELECT s.id, s.directory, s.title, datetime(s.time_created/1000,'unixepoch') as created, datetime(s.time_updated/1000,'unixepoch') as updated FROM session s"
+  filter_sql="AND ${session_filter}${date_condition} ORDER BY s.time_created DESC LIMIT $limit;"
+
+  # Keep FTS matches in SQLite. Do not send each candidate ID through Bash.
+  # If the index cannot be used, fall through to the LIKE scan.
+  if (( use_index && search_content )) && [[ "$HAS_V2" == 2 && "$HAS_V1" == 0 ]]; then
+    local match_expr
+    match_expr="$(index_match_expr "$query" "$fuzzy")"
+    if [[ -n "$match_expr" ]]; then
+      if [[ ! -f "$INDEX_DB" ]]; then
+        echo "sesh: building search index (one-time)…" >&2
+      fi
+      local index_uri match_sql
+      index_uri="$(escape_db_uri_path "$INDEX_DB")"
+      match_sql="$(escape_sql "$match_expr")"
+      if index_sync 1 && result="$(read_db -bail "${output_opts[@]}" "
+        ATTACH DATABASE 'file:${index_uri}?mode=ro' AS idx;
+        $select_sql
+        WHERE s.id IN (SELECT DISTINCT session_id FROM idx.search_fts WHERE search_fts MATCH '${match_sql}')
+        $filter_sql" 2>/dev/null)"; then
+        if (( json_output )); then
+          printf '%s\n' "${result:-[]}"
+        elif [[ -n "$result" ]]; then
+          printf '%s\n' "$result"
+        fi
+        return
+      fi
     fi
+  fi
+
+  local escaped where_clause word
+  escaped="$(escape_sql "$query")"
+  local terms=("$escaped")
+  if (( fuzzy )); then
+    IFS=' ' read -ra terms <<< "$escaped"
+  fi
+  where_clause="0"
+  for word in ${terms[@]+"${terms[@]}"}; do
+    where_clause+=" OR s.title LIKE '%${word}%' OR s.directory LIKE '%${word}%'"
+  done
+  if (( search_content && ${#terms[@]} )); then
+    where_clause+="$(search_content_clause "${terms[@]}")"
+  fi
+
+  local sql="$select_sql WHERE (${where_clause}) $filter_sql"
+  if (( json_output )); then
+    result="$(read_db -json "$sql")"
+    printf '%s\n' "${result:-[]}"
   else
     read_db -header -column "$sql"
   fi
