@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [3.0.4] - 2026-12-05
+
+### Changed
+
+- Content search checks recent sessions first and stops when it reaches the result limit.
+- Indexed search filters matches in SQLite, and the fallback looks up message content by session.
+- Updated OpenTUI Core and Solid to 0.9.12, `@opencode/plugin` to 2.4.3, and `@types/node` to 26.6.11.
+
+### Fixed
+
+- The global session picker opens at the intended width on OpenCode v1 and v2.
+
 ## [3.0.3] - 2026-11-25
 
 ### Changed
