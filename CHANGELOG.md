@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [3.0.5] - 2026-12-14
+
+### Changed
+
+- Updated OpenTUI Core and Solid to 0.9.17 and `@opencode/plugin` to 2.4.5.
+
 ## [3.0.4] - 2026-12-05
 
 ### Changed
