@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [3.0.6] - 2026-12-21
+
+### Changed
+
+- Updated `@opencode/plugin` to 2.5.1 and `@types/node` to 26.6.12.
+
 ## [3.0.5] - 2026-12-14
 
 ### Changed
